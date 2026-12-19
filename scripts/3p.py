@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess as _sp
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1447,6 +1448,7 @@ Subcommands:
   promote <think-run-id>
   consolidate-final <run-id>
   list
+  review-copy <run-id>
   clean <run-id>
   compact <run-id>
   prune [--apply] [--compact] [--dry-run] [--days N]
@@ -3954,6 +3956,7 @@ def _purge_run(anchor: Path, run_id: str, is_git: bool, still_eligible=None) -> 
             return out
         if run_dir.is_symlink():
             run_dir.unlink()
+        remove_review_copy(anchor, run_id)
         out["deleted"] = True
         return out
     with run_lifecycle_lock(run_dir):
@@ -3996,8 +3999,67 @@ def _purge_run(anchor: Path, run_id: str, is_git: bool, still_eligible=None) -> 
             else:
                 child.unlink()
     shutil.rmtree(run_dir, ignore_errors=True)
+    remove_review_copy(anchor, run_id)
     out["deleted"] = True
     return out
+
+
+# ---- review copy ------------------------------------------------------------------------------------------------
+# PAL can run a reviewer CLI inside a folder sandbox (WhaleCastle/pal-mcp-server#2): the reviewer reads only the
+# folder passed as clink's `working_directory` and the files the call names. 3p passes a fresh copy of the code,
+# never the repository itself, so a reviewer cannot open what the repository keeps out of git (untracked
+# notes, local output, credentials). The copy holds exactly what a snapshot would hold: tracked and untracked files
+# that git does not ignore, minus secret patterns, excludes, `.3p/` and `.git/`. It is rebuilt before every round,
+# so it shows the working tree as it is now, and `clean`/`prune` delete it with the run.
+
+def review_copy_path(anchor: Path, run_id: str) -> Path:
+    validate_run_id(run_id)
+    tag = hashlib.sha256(str(anchor.resolve()).encode()).hexdigest()[:10]
+    return Path(tempfile.gettempdir()).resolve() / f"3p-review-{os.getuid()}" / f"{run_id}-{tag}"
+
+
+def remove_review_copy(anchor: Path, run_id: str) -> None:
+    path = review_copy_path(anchor, run_id)
+    if path.is_symlink():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def cmd_review_copy(args: list) -> int:
+    if len(args) != 1:
+        print("Usage: 3p.py review-copy <run-id>", file=sys.stderr)
+        return 2
+    run_id = args[0]
+    anchor, is_git = find_anchor()
+    run_dir = run_dir_path(anchor, run_id)
+    state = read_state(run_dir)
+    if not is_git:  # never copy a whole folder that is not a repository (it may be the home folder)
+        print("review-copy: not a git checkout; call clink without working_directory", file=sys.stderr)
+        return 3
+    cfg = state["resolvedConfig"]
+    files = enumerate_files(anchor, cfg["excludes"], cfg["secretPatterns"], gitignore_rules(anchor), is_git)
+    dest = review_copy_path(anchor, run_id)
+    parent = dest.parent
+    parent.mkdir(mode=0o700, exist_ok=True)
+    if parent.is_symlink() or parent.stat().st_uid != os.getuid():
+        print(f"review-copy: {parent} is not a private folder of this user; refusing", file=sys.stderr)
+        return 1
+    os.chmod(parent, 0o700)
+    remove_review_copy(anchor, run_id)
+    dest.mkdir(mode=0o700)
+    copied = 0
+    for rel in files:
+        src = anchor / rel
+        if src.is_symlink() or not src.is_file() or not live_path_allowed(anchor, rel):
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+        copied += 1
+    print(dest)
+    print(f"review-copy: {copied} files", file=sys.stderr)
+    return 0
 
 
 def cmd_clean(args: list) -> int:
@@ -4375,6 +4437,7 @@ def main(argv: list) -> int:
         "consolidate-final": cmd_consolidate_final,
         "list": cmd_list,
         "clean": cmd_clean,
+        "review-copy": cmd_review_copy,
         "compact": cmd_compact,
         "prune": cmd_prune,
     }
